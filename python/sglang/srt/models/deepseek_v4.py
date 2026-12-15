@@ -4113,12 +4113,32 @@ class DeepseekV4Model(nn.Module):
                 self.engram_layout,
                 image_token_id=_engram_image_token_id(config),
             )
+        self.npu_prefetch_layers = ()
+        self.npu_prefetch_logged = False
+        if _is_npu and self.engram_layout is not None:
+            local_layers = tuple(
+                i
+                for i in range(self.start_layer, self.end_layer)
+                if self.layers[i].engram is not None
+            )
+            if all(
+                getattr(
+                    self.layers[i].engram.embed._offload_backend,
+                    "prefetch_enabled",
+                    False,
+                )
+                for i in local_layers
+            ):
+                self.npu_prefetch_layers = local_layers
         # A decode step's Engram value projections, beside the first layers.
         self.engram_kv_stream = (
             device_module.Stream()
-            if _is_cuda
-            and self.engram_layout is not None
-            and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
+            if self.npu_prefetch_layers
+            or (
+                _is_cuda
+                and self.engram_layout is not None
+                and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
+            )
             else None
         )
 
@@ -4252,6 +4272,34 @@ class DeepseekV4Model(nn.Module):
         run before the first layer and their projections on a side stream beside the
         first layers. None leaves each Engram to its own layer."""
         mode = forward_batch.forward_mode
+        if _is_npu:
+            if (
+                not self.npu_prefetch_layers
+                or hash_ids is None
+                or num_tokens == 0
+                or not mode.is_decode()
+                or forward_batch.engram_staged_rows is not None
+                or is_cp_active(forward_batch)
+                or torch.npu.is_current_stream_capturing()
+            ):
+                return None
+            # Full-replica DRAM lookups and replicated wkv have no collectives.
+            # Issue both on the side stream once the hashes are available.
+            side = self.engram_kv_stream
+            side.wait_stream(torch.npu.current_stream())
+            pending = {}
+            with torch.npu.stream(side):
+                for i in self.npu_prefetch_layers:
+                    layer = self.layers[i].engram
+                    rows = layer.embed_rows(
+                        hash_ids[:, layer.layer_hash_index], forward_batch, False
+                    )
+                    kv = layer.project(rows)
+                    pending[i] = (rows, kv, side.record_event())
+            if not self.npu_prefetch_logged:
+                logger.info("Engram NPU prefetch layers=%s", self.npu_prefetch_layers)
+                self.npu_prefetch_logged = True
+            return pending
         if (
             self.engram_kv_stream is None
             or hash_ids is None
@@ -4516,7 +4564,12 @@ class DeepseekV4Model(nn.Module):
                 )
                 if hoisted_engram_kv is not None:
                     _, kv, kv_ready = hoisted_engram_kv.pop(i)
-                    torch.cuda.current_stream().wait_event(kv_ready)
+                    if _is_npu:
+                        consumer = torch.npu.current_stream()
+                        consumer.wait_event(kv_ready)
+                        kv.record_stream(consumer)
+                    else:
+                        torch.cuda.current_stream().wait_event(kv_ready)
                     hidden_states = engram.gate(
                         state.residual, kv, input_ids=input_ids, gate_basis=gate_basis
                     )
