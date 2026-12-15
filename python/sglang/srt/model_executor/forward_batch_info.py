@@ -94,6 +94,9 @@ from sglang.srt.utils.device import (
 if TYPE_CHECKING:
     from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.hardware_backend.npu.modules.engram_mooncake import (
+        MooncakeDecodeInputs,
+    )
     from sglang.srt.layers.cp.base import BaseContextParallelMetadata
     from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
     from sglang.srt.layers.engram_staging import StagedRows
@@ -845,6 +848,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # first extend token, oldest first, [bs, n - 1] int32 (see EngramHasher).
     engram_history: Optional[torch.Tensor] = None
     engram_staged_rows: Optional[StagedRows] = None
+    # Stable hashes and BF16 rows refreshed before each NPU decode replay.
+    engram_decode_inputs: Optional[MooncakeDecodeInputs] = None
 
     # For dumper: int-hashed request / bootstrap-room IDs (derived from rids)
     rids_int: Optional[torch.Tensor] = None

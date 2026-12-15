@@ -24,7 +24,7 @@ from sglang.srt.arg_groups.overrides import (
     run_post_process_pass,
 )
 from sglang.srt.environ import envs
-from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
     derive_attn_tp_size,
@@ -124,6 +124,17 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
             raise ValueError(
                 "--engram-config: replication 'group_shards' does not support "
                 "pipeline parallelism."
+            )
+    if config.pool is not None:
+        from sglang.srt.hardware_backend.npu.engram_pool import needs_row_staging
+
+        if needs_row_staging(config.pool):
+            declare_resolution(
+                server_args,
+                "_resolve_engram_config",
+                cuda_graph_config=with_phase(
+                    cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+                ),
             )
     declare_resolution(server_args, "_resolve_engram_config", engram_config=config)
     logger.info("DeepSeek-V4.1 Engram tables: %s", config)

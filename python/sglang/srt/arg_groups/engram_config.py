@@ -46,6 +46,9 @@ class EngramPoolConfig:
     contribute: bool = True
     timeout_seconds: int = 1800
     executor: str = "mte"
+    backend: str = "native"
+    owner_endpoint: str = ""
+    host_mem_max_gib: int = 0
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "EngramPoolConfig":
@@ -58,6 +61,12 @@ class EngramPoolConfig:
         config = cls(**raw)
         if config.executor not in ("mte", "aicpu"):
             raise ValueError("--engram-config: pool.executor must be 'mte' or 'aicpu'")
+        if config.backend != "native":
+            from sglang.srt.hardware_backend.npu import engram_pool
+
+            config = engram_pool.resolve_external_pool(config, raw)
+        elif {"owner_endpoint", "host_mem_max_gib"} & raw.keys():
+            raise ValueError("--engram-config: owner settings require a mooncake pool")
         if config.world_size < 0 or config.timeout_seconds <= 0:
             raise ValueError(
                 "--engram-config: pool world_size must be nonnegative and timeout_seconds positive"
@@ -91,6 +100,8 @@ class EngramConfig:
     def from_dict(cls, raw: Dict[str, Any]) -> "EngramConfig":
         raw = dict(raw)
         pool = EngramPoolConfig.from_dict(raw.pop("pool")) if "pool" in raw else None
+        if pool is not None and pool.backend == "mooncake":
+            raw.setdefault("placement", EngramPlacement.CPU)
         if raw.get("lookup") == EngramLookup.COLLECTIVE:
             raw = {**raw, "lookup": EngramLookup.AUTO}
         fields = {f.name: f for f in dataclasses.fields(cls)}

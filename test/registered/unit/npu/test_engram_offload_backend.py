@@ -34,6 +34,15 @@ _HEAD_DIM = 64
 _N_HASH_COLS = 4  # (max_ngram_size - 1) * n_heads
 _NUM_EMBEDDINGS = 1000
 _SLOT_GIB = 1 << 30
+_MOONCAKE_POOL = {
+    "backend": "mooncake",
+    "store_url": "tcp://127.0.0.1:29557",
+    "owner_endpoint": "127.0.0.1:29558",
+    "executor": "aicpu",
+    "world_size": 5,
+    "host_mem_max_gib": 185,
+    "timeout_seconds": 60,
+}
 
 _LAYOUT = EngramLayout(
     max_ngram_size=3,
@@ -277,12 +286,16 @@ class TestPoolConfig(CustomTestCase):
             None,
             {"world_size": True},
             {"unknown": 1},
+            {"backend": "other"},
+            {"owner_endpoint": "127.0.0.1:29558"},
+            {"host_mem_max_gib": 1},
             {"world_size": -1},
             {"world_size": 8},
             {"contribute": "false"},
             {"contribute": False},
             {"timeout_seconds": 0},
             {"executor": "auto"},
+            {"executor": "device_urma"},
             {"executor": True},
             {"store_url": "http://127.0.0.1:8500"},
             {"store_url": "tcp://127.0.0.1"},
@@ -997,6 +1010,223 @@ class TestPlacementRouting(CustomTestCase):
             self.assertRaisesRegex(ValueError, "device-local table shards"),
         ):
             self._embedding(self._int8_storage)
+
+    def test_mooncake_pool_config(self):
+        cfg = EngramConfig.from_dict({"pool": _MOONCAKE_POOL})
+        self.assertEqual(cfg.pool.backend, "mooncake")
+        self.assertFalse(cfg.pool.contribute)
+        self.assertNotIn("contribute", _MOONCAKE_POOL)
+        self.assertEqual(cfg.placement, EngramPlacement.CPU)
+        self.assertEqual(cfg.replication, EngramReplication.NONE)
+        self.assertEqual(
+            EngramPoolConfig.from_dict({"backend": "native"}), EngramPoolConfig()
+        )
+        default = _MOONCAKE_POOL.copy()
+        del default["executor"]
+        self.assertEqual(EngramPoolConfig.from_dict(default).executor, "mte")
+        for key in (
+            "owner_endpoint",
+            "store_url",
+            "world_size",
+            "host_mem_max_gib",
+        ):
+            pool = _MOONCAKE_POOL.copy()
+            del pool[key]
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                EngramConfig.from_dict({"pool": pool})
+        for override in (
+            {"backend": "native"},
+            {"executor": "device_urma"},
+            {"executor": "device_rdma"},
+            {"executor": "device_sdma"},
+            {"contribute": True},
+            {"contribute": False},
+            {"world_size": 1},
+            {"host_mem_max_gib": 0},
+        ):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                EngramConfig.from_dict({"pool": {**_MOONCAKE_POOL, **override}})
+        for override in (
+            {"replication": "per_node"},
+            {"placement": "gpu"},
+            {"host_uva": True},
+        ):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                EngramConfig.from_dict({"pool": _MOONCAKE_POOL, **override})
+
+    def test_mooncake_transport_by_device(self):
+        from sglang.srt.hardware_backend.npu import utils
+        from sglang.srt.hardware_backend.npu.modules import engram_mooncake as backend
+
+        for soc, executor, transport in (
+            (220, "aicpu", "device_rdma"),
+            (229, "aicpu", "device_rdma"),
+            (250, "mte", "device_sdma"),
+            (260, "aicpu", "device_urma"),
+        ):
+            with (
+                self.subTest(soc=soc),
+                patch.object(utils, "is_npu_arch35", return_value=soc == 260),
+                patch.object(utils, "is_npu_arch22", return_value=soc < 260),
+                patch.object(torch, "npu", Mock(), create=True) as npu,
+            ):
+                npu.get_soc_version.return_value = soc
+                self.assertEqual(backend._resolve_transport(executor), transport)
+                wrong = "mte" if executor == "aicpu" else "aicpu"
+                with self.assertRaisesRegex(ValueError, f"pool.executor='{executor}'"):
+                    backend._resolve_transport(wrong)
+
+    def test_mooncake_layers_share_one_reader(self):
+        from sglang.srt.hardware_backend.npu import utils
+        from sglang.srt.hardware_backend.npu.modules import engram_mooncake as backend
+
+        api = Mock()
+        with (
+            patch.dict(sys.modules, {"mooncake.engram": api}),
+            patch.object(utils, "is_npu_arch35", return_value=True),
+            patch.object(utils, "is_npu_arch22", return_value=False),
+            patch.object(torch, "npu", Mock(), create=True),
+            patch.object(backend.atexit, "register"),
+        ):
+            self.addCleanup(backend._open_store.cache_clear)
+            pool = EngramPoolConfig.from_dict(_MOONCAKE_POOL)
+            readers = [
+                backend.MooncakeEngramBackend(_LAYOUT, 256, layer, True, pool)
+                for layer in _LAYOUT.layer_ids
+            ]
+            self.assertIs(readers[0].store, readers[1].store)
+            api.EngramStore.assert_called_once()
+            config = api.EngramStoreConfig.call_args.kwargs
+            self.assertNotIn("namespace", api.EngramStore.call_args.kwargs)
+            self.assertEqual(readers[0].protocol, "device_urma")
+            self.assertEqual(config["timeout"], pool.timeout_seconds)
+            self.assertEqual(
+                config["memory_engine_config"],
+                {
+                    "server_url": pool.store_url,
+                    "transport": "device_urma",
+                    "owner_endpoints": [pool.owner_endpoint],
+                    "world_size": pool.world_size,
+                    "host_mem_max_gib": pool.host_mem_max_gib,
+                },
+            )
+            self.assertEqual(config["group_size"], 1)
+
+    def test_mooncake_refreshes_static_rows_once_per_step(self):
+        from contextlib import nullcontext
+
+        from sglang.srt.hardware_backend.npu.modules.engram_mooncake import (
+            MooncakeDecodeInputs,
+        )
+
+        batch = SimpleNamespace(input_ids=torch.tensor([5, 2]))
+        hasher = Mock()
+        hasher.side_effect = lambda ids, _: (
+            torch.stack([ids, ids + 10], 1).unsqueeze(-1).expand(-1, -1, 3).contiguous()
+        )
+
+        def lookup(names, ids, outputs, *, scales):
+            self.assertEqual(names, ("5", "9"))
+            for j, out in enumerate(outputs):
+                out.copy_(ids[:, j].unsqueeze(-1).expand_as(out))
+
+        store = Mock()
+        store.lookup_device.side_effect = lookup
+        model = SimpleNamespace(
+            engram_hasher=hasher,
+            engram_layout=_LAYOUT,
+            layers={
+                i: SimpleNamespace(
+                    engram=SimpleNamespace(
+                        layer_hash_index=j,
+                        embed=SimpleNamespace(
+                            _offload_backend=SimpleNamespace(
+                                dim=4,
+                                store=store,
+                                name=str(i),
+                                scale=torch.zeros(1, dtype=torch.uint8),
+                            )
+                        ),
+                    )
+                )
+                for j, i in enumerate(_LAYOUT.layer_ids)
+            },
+        )
+        with patch.object(torch, "npu", Mock(), create=True):
+            stage = MooncakeDecodeInputs(model, batch, nullcontext)
+        # Simulate NPU replay writing new IDs to the captured output.
+        stage.hash_graph.replay.side_effect = lambda: stage.ids.copy_(
+            hasher.side_effect(batch.input_ids, batch)
+        )
+        from sglang.srt.layers.engram import Engram, EngramHasher
+
+        self.assertIs(batch.engram_decode_inputs, stage)
+        self.assertIs(EngramHasher.forward(hasher, batch.input_ids, batch), stage.ids)
+        for j, layer in enumerate(model.layers.values()):
+            self.assertIs(
+                Engram.embed_rows(layer.engram, stage.ids[:, j], batch, False),
+                stage.outputs[j],
+            )
+        addresses = [t.data_ptr() for t in stage.outputs]
+        for step in range(3):
+            batch.input_ids.add_(1)
+            stage.refresh()
+            hasher.assert_called_once_with(batch.input_ids, batch)
+            self.assertEqual(stage.hash_graph.replay.call_count, step + 1)
+            self.assertEqual(store.lookup_device.call_count, step + 1)
+            for j, t in enumerate(batch.engram_decode_inputs.outputs):
+                self.assertEqual(t.data_ptr(), addresses[j])
+                torch.testing.assert_close(t[:, 0, 0].long(), batch.input_ids + j * 10)
+
+    def test_mooncake_standalone_keeps_decode_graph(self):
+        from sglang.srt.arg_groups import deepseek_v4_hook as hook
+        from sglang.srt.hardware_backend.npu.engram_pool import needs_row_staging
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            CudaGraphConfig,
+            Phase,
+            with_phase,
+        )
+
+        graphs = with_phase(CudaGraphConfig(), Phase.PREFILL, backend=Backend.FULL)
+        model = SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v41"))
+        for raw, disable in (
+            ({"pool": _MOONCAKE_POOL}, True),
+            ({"pool": dict(_MOONCAKE_POOL, executor="mte")}, False),
+            ({"placement": "cpu", "pool": {"executor": "aicpu"}}, False),
+            ({"placement": "cpu"}, False),
+            ({"placement": "cpu", "host_uva": True}, False),
+        ):
+            cfg = SimpleNamespace(
+                engram_config=raw,
+                nnodes=1,
+                load_format="auto",
+                remote_instance_weight_loader_start_seed_via_transfer_engine=False,
+                cuda_graph_config=graphs,
+            )
+            with (
+                self.subTest(config=raw),
+                patch.object(hook, "resolving_view", return_value=cfg),
+                patch.object(hook, "model_config_of", return_value=model),
+                patch.object(hook, "is_npu", return_value=True),
+                patch.object(hook, "declare_resolution") as declared,
+            ):
+                hook._resolve_engram_config(object())
+                pool = declared.call_args.kwargs["engram_config"].pool
+                self.assertEqual(needs_row_staging(pool), disable)
+                overrides = [
+                    call.kwargs["cuda_graph_config"]
+                    for call in declared.call_args_list
+                    if "cuda_graph_config" in call.kwargs
+                ]
+                self.assertEqual(len(overrides), int(disable))
+                for phase in Phase.ALL:
+                    self.assertEqual(graphs[phase].backend, Backend.FULL)
+                    if disable:
+                        expected = (
+                            Backend.DISABLED if phase == Phase.PREFILL else Backend.FULL
+                        )
+                        self.assertEqual(overrides[0][phase].backend, expected)
 
     def test_multinode_npu_replication_config_is_accepted(self):
         from sglang.srt.arg_groups import deepseek_v4_hook as hook

@@ -31,12 +31,13 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.npu.attention.dcp import get_mla_dcp_backend
+from sglang.srt.hardware_backend.npu.engram_pool import needs_row_staging
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.base_graph_backend import (
     BaseGraphBackend,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import empty_context, get_bool_env_var, get_compiler_backend
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -64,6 +65,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         self._decode_runner = cuda_graph_runner
         self._graphs: Dict[Any, Any] = {}
         self._outputs: Dict[Any, Any] = {}
+        self._engram_inputs = {}
         self._pool = None
         self._device_module = cuda_graph_runner.device_module
         self._device_id = self._device_module.current_device()
@@ -451,8 +453,6 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             if post_warmup_hook is not None:
                 post_warmup_hook()
 
-        graph = torch.npu.NPUGraph()
-
         graph_ctx: Callable[..., AbstractContextManager]
         if (
             self._memory_saver_adapter is not None
@@ -465,12 +465,27 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         else:
             graph_ctx = torch.npu.graph
 
-        with graph_ctx(
-            graph,
+        capture = partial(
+            graph_ctx,
             pool=self._pool,
             stream=self._capture_stream,
             auto_dispatch_capture=True,
-        ):
+        )
+        if hasattr(capture_inputs, "engram_decode_inputs"):
+            config = get_exec().offload.engram_config
+            if config is not None and needs_row_staging(config.pool):
+                from sglang.srt.hardware_backend.npu.modules.engram_mooncake import (
+                    MooncakeDecodeInputs,
+                )
+
+                model = self._decode_runner.model_runner.model.model
+                self._engram_inputs[shape_key] = MooncakeDecodeInputs(
+                    model, capture_inputs, capture
+                )
+                logger.info("Staged Mooncake Engram rows for NPU graph %s", shape_key)
+
+        graph = torch.npu.NPUGraph()
+        with capture(graph):
             out = forward_fn()
 
         self._graphs[shape_key] = graph
@@ -489,6 +504,8 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         static_forward_batch: ForwardBatch,
         **kwargs,
     ) -> Any:
+        if shape_key in self._engram_inputs:
+            self._engram_inputs[shape_key].refresh()
         runner = self._decode_runner
         if runner is not None:
             from sglang.srt.speculative import (
@@ -620,6 +637,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             self._rebind_fence.synchronize()
             self._rebind_fence = None
         self._graphs.clear()
+        self._engram_inputs.clear()
         self._outputs.clear()
         self._pool = None
         self._decode_runner = None
