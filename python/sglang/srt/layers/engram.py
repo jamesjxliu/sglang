@@ -1448,6 +1448,16 @@ class EngramEmbedding(nn.Module):
             if not int8_storage:
                 raise ValueError("--engram-config: host_uva requires an INT8 table")
         elif config.placement == EngramPlacement.CPU:
+            if is_npu() and os.environ.get("ENGRAM_ME_DIR"):
+                from sglang.srt.hardware_backend.npu.modules.engram_mooncake import (
+                    MooncakeEngramBackend,
+                )
+
+                self._offload_backend = MooncakeEngramBackend(
+                    layout, dim, layer_id, storage
+                )
+                self._offload_backend.install_params(self)
+                return
             if int8_storage:
                 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 
