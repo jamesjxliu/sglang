@@ -1555,7 +1555,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                         self.backend.capture_one,
                         shape_key,
                         run_once,
-                        capture_inputs=None,
+                        capture_inputs=forward_batch
+                        if self.model_runner.device == "npu"
+                        else None,
                         post_warmup_hook=post_warmup_hook,
                     ),
                     run_once,

@@ -368,6 +368,10 @@ class EngramHasher(nn.Module):
     def forward(
         self, input_ids: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
+        # The NPU hash graph already committed this step's request history.
+        decode = getattr(forward_batch, "engram_decode_inputs", None)
+        if decode is not None:
+            return decode.ids
         assert self.history is not None, "EngramHasher.init_history was not called"
         n = self.max_ngram_size
         num_tokens = input_ids.shape[0]
@@ -1448,6 +1452,16 @@ class EngramEmbedding(nn.Module):
             if not int8_storage:
                 raise ValueError("--engram-config: host_uva requires an INT8 table")
         elif config.placement == EngramPlacement.CPU:
+            if config.pool is not None and config.pool.backend == "mooncake":
+                from sglang.srt.hardware_backend.npu.modules.engram_mooncake import (
+                    MooncakeEngramBackend,
+                )
+
+                self._offload_backend = MooncakeEngramBackend(
+                    layout, dim, layer_id, storage, config.pool
+                )
+                self._offload_backend.install_params(self)
+                return
             if int8_storage:
                 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 
@@ -2095,6 +2109,9 @@ class Engram(nn.Module):
         cp_all_tokens: bool,
     ) -> torch.Tensor:
         """The rows the scheduler staged for this batch, else the table lookup."""
+        decode = getattr(forward_batch, "engram_decode_inputs", None)
+        if decode is not None:
+            return decode.outputs[self.layer_hash_index]
         staged = None if forward_batch is None else forward_batch.engram_staged_rows
         if staged is not None:
             rows = self.embed.dequant_staged(
